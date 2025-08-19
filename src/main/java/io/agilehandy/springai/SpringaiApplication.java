@@ -28,6 +28,10 @@ import javax.sound.sampled.AudioFormat;
 import javax.sound.sampled.AudioSystem;
 import javax.sound.sampled.LineUnavailableException;
 import javax.sound.sampled.TargetDataLine;
+import javax.sound.sampled.AudioInputStream;
+import javax.sound.sampled.AudioFileFormat;
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.util.Scanner;
 
@@ -120,16 +124,68 @@ public class SpringaiApplication {
                 line.open(format);
                 byte[] data = new byte[line.getBufferSize()];
                 line.start();
+
+                // Utterance segmentation state
+                boolean capturing = false;
+                ByteArrayOutputStream pcmBuffer = new ByteArrayOutputStream(64_000);
+                long silenceStartNanos = -1L;
+                // Configure thresholds
+                int amplitudeThreshold = 1200;         // adjust if needed (0..32767)
+                long maxSilenceAfterSpeechMs = 500;    // end utterance if this much silence occurs after speech
+
                 while(!interrupted()) {
-                    line.read(data, 0, data.length);
-                    boolean isSilence = this.isSilenceDetected(data, 1500);
-                    if (isSilence) {
-                        Resource byteArrayResource = new ByteArrayResource(data);
-                        AudioTranscriptionResponse response = transcriptionModel.call(new AudioTranscriptionPrompt(byteArrayResource));
-                        String transcription = response.getResult().getOutput();
-                        System.out.println("Transcription: " + transcription);
+                    int read = line.read(data, 0, data.length);
+                    if (read <= 0) {
+                        continue;
+                    }
+
+                    boolean silent = this.isSilenceDetected(data, amplitudeThreshold);
+
+                    if (!capturing) {
+                        // Not capturing yet; start when sound is detected
+                        if (!silent) {
+                            capturing = true;
+                            silenceStartNanos = -1L;
+                            pcmBuffer.reset();
+                            pcmBuffer.write(data, 0, read);
+                        }
+                    } else {
+                        // Already capturing an utterance
+                        pcmBuffer.write(data, 0, read);
+
+                        if (silent) {
+                            if (silenceStartNanos < 0) {
+                                silenceStartNanos = System.nanoTime();
+                            } else {
+                                long silentMs = (System.nanoTime() - silenceStartNanos) / 1_000_000L;
+                                if (silentMs >= maxSilenceAfterSpeechMs) {
+                                    // finalize utterance and send for transcription
+                                    byte[] wavBytes = toWavBytes(pcmBuffer.toByteArray(), format);
+                                    if (wavBytes != null && wavBytes.length > 44) { // basic guard
+                                        Resource wavResource = new ByteArrayResource(wavBytes) {
+                                            @Override
+                                            public String getFilename() {
+                                                return "mic.wav";
+                                            }
+                                        };
+                                        AudioTranscriptionResponse response =
+                                                transcriptionModel.call(new AudioTranscriptionPrompt(wavResource));
+                                        String transcription = response.getResult().getOutput();
+                                        System.out.println("Transcription: " + transcription);
+                                    }
+                                    // reset for next utterance
+                                    capturing = false;
+                                    pcmBuffer.reset();
+                                    silenceStartNanos = -1L;
+                                }
+                            }
+                        } else {
+                            // Sound again; reset silence timer
+                            silenceStartNanos = -1L;
+                        }
                     }
                 }
+
                 System.out.println("stop recording");
                 line.close();
             } catch (LineUnavailableException e) {
@@ -147,20 +203,31 @@ public class SpringaiApplication {
         }
     }
 
+    // Convert raw PCM bytes into a proper WAV file in memory
+    private static byte[] toWavBytes(byte[] pcm, AudioFormat format) {
+        try (ByteArrayInputStream bais = new ByteArrayInputStream(pcm);
+             AudioInputStream ais = new AudioInputStream(bais, format, pcm.length / format.getFrameSize());
+             ByteArrayOutputStream baos = new ByteArrayOutputStream(pcm.length + 44)) {
+            AudioSystem.write(ais, AudioFileFormat.Type.WAVE, baos);
+            return baos.toByteArray();
+        } catch (Exception e) {
+            System.err.println("Failed to build WAV: " + e.getMessage());
+            return null;
+        }
+    }
+
     private boolean isSilenceDetected(byte[] audioBuffer, int silenceThreshold) {
-        for (int i = 0; i < audioBuffer.length; i += 2) { // Process 16-bit samples
-            short sample = (short) ((audioBuffer[i + 1] << 8) | (audioBuffer[i] & 0xFF));
-            if (Math.abs(sample) > silenceThreshold) {
-                // Sound detected
-                // Reset silence counter or perform other actions
-                return false;
-            } else {
-                // Silence detected
-                // Increment silence counter or perform other actions
-                return true;
+        int maxAbs = 0;
+        for (int i = 0; i + 1 < audioBuffer.length; i += 2) { // Process 16-bit samples (little-endian)
+            int low = audioBuffer[i] & 0xFF;
+            int high = audioBuffer[i + 1]; // signed
+            short sample = (short) ((high << 8) | low);
+            int abs = Math.abs(sample);
+            if (abs > maxAbs) {
+                maxAbs = abs;
             }
         }
-        return false;
+        return maxAbs <= silenceThreshold;
     }
 
     private void audioChat(ChatClient chatClient, OpenAiAudioSpeechModel speechModel) {
