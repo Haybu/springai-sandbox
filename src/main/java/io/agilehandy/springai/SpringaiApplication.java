@@ -1,5 +1,7 @@
 package io.agilehandy.springai;
 
+import org.springframework.ai.audio.transcription.AudioTranscriptionPrompt;
+import org.springframework.ai.audio.transcription.AudioTranscriptionResponse;
 import org.springframework.ai.chat.client.ChatClient;
 import org.springframework.ai.chat.client.advisor.MessageChatMemoryAdvisor;
 import org.springframework.ai.chat.memory.ChatMemory;
@@ -22,7 +24,14 @@ import org.springframework.core.io.Resource;
 import org.springframework.http.MediaType;
 import org.springframework.util.MimeTypeUtils;
 
+import javax.sound.sampled.AudioFormat;
+import javax.sound.sampled.AudioSystem;
+import javax.sound.sampled.LineUnavailableException;
+import javax.sound.sampled.TargetDataLine;
+import java.io.IOException;
 import java.util.Scanner;
+
+import static java.lang.Thread.interrupted;
 
 @SpringBootApplication
 public class SpringaiApplication {
@@ -49,17 +58,20 @@ public class SpringaiApplication {
 
     @Bean
     CommandLineRunner cmd(ChatClient chatClient, OpenAiChatModel chatModel
-            , OpenAiImageModel imageModel, OpenAiAudioSpeechModel speechModel) {
+            , OpenAiImageModel imageModel, OpenAiAudioSpeechModel speechModel,
+                          OpenAiAudioTranscriptionModel transcriptionModel) {
         return e -> {
-            chat(chatClient, speechModel, "who is the president of united states of america?");
+            chat(chatClient, speechModel, transcriptionModel,"who is the president of united states of america?");
+
         };
     }
 
-    private void chat(ChatClient chatClient, OpenAiAudioSpeechModel speechModel, String prompt) {
+    private void chat(ChatClient chatClient, OpenAiAudioSpeechModel speechModel, OpenAiAudioTranscriptionModel transcriptionModel, String prompt) {
         //String response = chatClient.prompt().user(prompt).call().content();
         //this.tts(speechModel, response, true);
         //this.stt(chatClient, speechModel);
-        this.audioChat(chatClient, speechModel);
+        //this.audioChat(chatClient, speechModel);
+        transcribe(transcriptionModel);
     }
 
     // Text to Speech
@@ -95,6 +107,60 @@ public class SpringaiApplication {
                 .call()
                 .content();
         tts(speechModel, response, false);
+    }
+
+    private void transcribe(OpenAiAudioTranscriptionModel transcriptionModel) {
+        Thread thread = new Thread( () -> {
+            // start recording
+            System.out.println("Start recording");
+            AudioFormat format = new AudioFormat(16_000, 16, 1, true, false);
+            TargetDataLine line = null;
+            try {
+                line = AudioSystem.getTargetDataLine(format);
+                line.open(format);
+                byte[] data = new byte[line.getBufferSize()];
+                line.start();
+                while(!interrupted()) {
+                    line.read(data, 0, data.length);
+                    boolean isSilence = this.isSilenceDetected(data, 1500);
+                    if (isSilence) {
+                        Resource byteArrayResource = new ByteArrayResource(data);
+                        AudioTranscriptionResponse response = transcriptionModel.call(new AudioTranscriptionPrompt(byteArrayResource));
+                        String transcription = response.getResult().getOutput();
+                        System.out.println("Transcription: " + transcription);
+                    }
+                }
+                System.out.println("stop recording");
+                line.close();
+            } catch (LineUnavailableException e) {
+                throw new RuntimeException(e);
+            }
+        });
+        thread.start();
+
+        try {
+            System.out.println("Press ENTER to stop...");
+            System.in.read();
+            thread.interrupt();
+        } catch (IOException e) {
+            throw new RuntimeException(e);
+        }
+    }
+
+    private boolean isSilenceDetected(byte[] audioBuffer, int silenceThreshold) {
+        for (int i = 0; i < audioBuffer.length; i += 2) { // Process 16-bit samples
+            short sample = (short) ((audioBuffer[i + 1] << 8) | (audioBuffer[i] & 0xFF));
+            if (Math.abs(sample) > silenceThreshold) {
+                // Sound detected
+                // Reset silence counter or perform other actions
+                return false;
+            } else {
+                // Silence detected
+                // Increment silence counter or perform other actions
+                return true;
+            }
+        }
+        return false;
     }
 
     private void audioChat(ChatClient chatClient, OpenAiAudioSpeechModel speechModel) {
