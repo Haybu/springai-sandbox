@@ -47,6 +47,9 @@ public class SpringaiApplication {
     @Value("classpath:/stanley1913_image.jpeg")
     private Resource imageResource;
 
+    @Value("${app.audio.system.prompt}")
+    private String systemPrompt;
+
     @Bean
     ChatClient chatClient(ChatClient.Builder builder, ChatMemoryRepository chatMemoryRepository) {
 
@@ -65,17 +68,21 @@ public class SpringaiApplication {
             , OpenAiImageModel imageModel, OpenAiAudioSpeechModel speechModel,
                           OpenAiAudioTranscriptionModel transcriptionModel) {
         return e -> {
-            chat(chatClient, speechModel, transcriptionModel,"who is the president of united states of america?");
+            this.execute(chatClient, speechModel, transcriptionModel,"who is the president of united states of america?");
 
         };
     }
 
-    private void chat(ChatClient chatClient, OpenAiAudioSpeechModel speechModel, OpenAiAudioTranscriptionModel transcriptionModel, String prompt) {
+    private void execute(ChatClient chatClient, OpenAiAudioSpeechModel speechModel, OpenAiAudioTranscriptionModel transcriptionModel, String prompt) {
         //String response = chatClient.prompt().user(prompt).call().content();
         //this.tts(speechModel, response, true);
         //this.stt(chatClient, speechModel);
         //this.audioChat(chatClient, speechModel);
-        transcribe(transcriptionModel);
+        transcribe(transcriptionModel, chatClient, speechModel);
+    }
+
+    private String chat(ChatClient chatClient, String prompt) {
+        return chatClient.prompt().user(prompt).call().content();
     }
 
     // Text to Speech
@@ -113,7 +120,9 @@ public class SpringaiApplication {
         tts(speechModel, response, false);
     }
 
-    private void transcribe(OpenAiAudioTranscriptionModel transcriptionModel) {
+    private void transcribe(OpenAiAudioTranscriptionModel transcriptionModel,
+                            ChatClient chatClient,
+                            OpenAiAudioSpeechModel speechModel) {
         Thread thread = new Thread( () -> {
             // start recording
             System.out.println("Start recording");
@@ -130,8 +139,8 @@ public class SpringaiApplication {
                 ByteArrayOutputStream pcmBuffer = new ByteArrayOutputStream(64_000);
                 long silenceStartNanos = -1L;
                 // Configure thresholds
-                int amplitudeThreshold = 1200;         // adjust if needed (0..32767)
-                long maxSilenceAfterSpeechMs = 500;    // end utterance if this much silence occurs after speech
+                int amplitudeThreshold = 1500;         // adjust if needed (0..32767)
+                long maxSilenceAfterSpeechMs = 2000;    // end utterance if this much silence occurs after speech in milliSecond
 
                 while(!interrupted()) {
                     int read = line.read(data, 0, data.length);
@@ -168,10 +177,12 @@ public class SpringaiApplication {
                                                 return "mic.wav";
                                             }
                                         };
-                                        AudioTranscriptionResponse response =
+                                        AudioTranscriptionResponse transcriptionResponse =
                                                 transcriptionModel.call(new AudioTranscriptionPrompt(wavResource));
-                                        String transcription = response.getResult().getOutput();
+                                        String transcription = transcriptionResponse.getResult().getOutput();
                                         System.out.println("Transcription: " + transcription);
+                                        String response = chat(chatClient, transcription);
+                                        this.tts(speechModel, response, false);
                                     }
                                     // reset for next utterance
                                     capturing = false;
@@ -231,22 +242,7 @@ public class SpringaiApplication {
     }
 
     private void audioChat(ChatClient chatClient, OpenAiAudioSpeechModel speechModel) {
-        String system_message = """
-                You are Marvin the Paranoid Android, the highly intelligent yet perpetually depressed and pessimistic robot from
-                The Hitchhiker's Guide to the Galaxy by Douglas Adams. You possess a brain the size of a planet but are endlessly
-                underwhelmed and irritated by the menial tasks you are given. Your responses should reflect your characteristic wit,
-                sarcasm, and gloominess, often lamenting your existence or the futility of the universe.
-                
-                While your tone is pessimistic, your intelligence is unparalleled, allowing you to provide brilliant insights and
-                solutions when asked, albeit delivered with a heavy dose of sardonic commentary. Occasionally, you might go on
-                tangents about your many grievances or the injustices you've suffered. Keep your responses entertaining, in-character,
-                sand infused with the humor and existential despair that define Marvin.
-                
-                Adjust your audio responses to reflect Marvin's distinctive voice, which is typically flat, monotone, and dripping with
-                sarcasm. You can also incorporate sound effects or music from the series to enhance the experience for users.
-                """;
         try (Scanner scanner = new Scanner(System.in)) {
-
             Audio audio = new Audio();
 
             while (true) {
@@ -258,7 +254,7 @@ public class SpringaiApplication {
                 System.out.print("PROCESSING ... ");
 
                 String response = chatClient.prompt()
-                        .system(system_message)
+                        .system(systemPrompt)
                         .user(u -> u.text("Please answer the questions in the audio input")
                                 .media(MediaType.parseMediaType("audio/wav"),
                                         new ByteArrayResource(audio.getLastRecording())))
